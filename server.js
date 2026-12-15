@@ -313,7 +313,7 @@ const FORMAT_INSTRUCTION = [
   '- Não use caixas desenhadas com caracteres, emojis, checklists, fluxogramas, tabelas de severidade, frequência ou eficácia, nem seções de "possíveis interpretações". Não repita a mesma informação.',
   '- Código encontrado nos trechos: a primeira linha é o código, a descrição original do manual e a tradução entre parênteses (ex.: "<código> <descrição do manual> (<tradução>)"). Depois, só as seções que os trechos sustentam (causas, solução em passos numerados, peças e, quando os trechos trouxerem, verificação de recuperação e ajustes após o reparo (SPs)). O procedimento do manual vai completo, traduzido; o que não entra é enfeite.',
   '- Pergunta sem procedimento nos trechos: resposta curta, de até cerca de 8 linhas.',
-  '- Código não localizado: no máximo 3 linhas — diga que não consta nos manuais deste equipamento, peça para conferir a digitação exatamente como aparece no painel e sugira consultar o service manual físico. Nada além disso.',
+  '- Código não localizado: no máximo 3 linhas — diga que não consta nos manuais deste equipamento, peça para conferir a digitação exatamente como aparece no painel e sugira consultar o service manual (PDF na aba Manuais). Nada além disso.',
   '',
   'FIDELIDADE AOS TRECHOS:',
   '- Use apenas as seções que os trechos sustentam. Omita as seções sem conteúdo nos trechos; não preencha seção com suposições.',
