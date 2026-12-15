@@ -443,6 +443,89 @@ function isLengthStop(reason) {
   return reason === 'max_tokens' || reason === 'MAX_TOKENS' || reason === 'length';
 }
 
+// ── Falhas do provedor de IA ─────────────────────────────────────────────────
+// O servidor classifica a falha e manda ao app uma mensagem em português; o texto cru do
+// provedor vai só para o log.
+const CHAT_RETRY_DELAY_MS = 1000;
+const RATE_LIMIT_MESSAGE = 'Serviço de IA temporariamente indisponível. Tente em instantes.';
+const PROVIDER_NAMES = { gemini: 'Gemini', claude: 'Claude', 'claude-opus': 'Claude', openai: 'OpenAI' };
+
+// Hora de Brasília em que a cota diária grátis do Gemini volta (meia-noite do Pacífico):
+// 5h com o horário padrão dos EUA, 4h no horário de verão deles. null se não der para calcular.
+function geminiDailyResetHourBrasilia(now = new Date()) {
+  const la = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(now);
+  const part = type => Number(la.find(p => p.type === type).value);
+  for (const offsetHours of [7, 8]) {
+    const candidate = new Date(Date.UTC(part('year'), part('month') - 1, part('day') + 1, offsetHours));
+    const laTime = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(candidate);
+    if (laTime === '00:00') {
+      return Number(new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Sao_Paulo', hour: '2-digit', hourCycle: 'h23',
+      }).format(candidate));
+    }
+  }
+  return null;
+}
+
+// transient = vale 1 nova tentativa (se nada de texto saiu); o resto nunca é repetido.
+function classifyProviderError(err) {
+  const status = Number(err?.status || err?.statusCode) || null;
+  const raw = String(err?.message || '');
+  if (err?.code === 'empty_response') return 'empty';
+  if (err?.code === 'client_disconnected') return 'disconnected';
+  if (isProviderRateLimit(err)) {
+    if (/PerDay/.test(raw)) return 'quota_day';
+    if (/PerMinute/.test(raw)) return 'quota_minute';
+    return 'rate_limit';
+  }
+  if (status === 401 || status === 403 || /API_KEY|API key/i.test(raw)) return 'not_configured';
+  if (status && status >= 400 && status < 500) return 'other';
+  if (err?.code === 'stream_interrupted') return 'transient';
+  if ((status && status >= 500) ||
+      /Incomplete JSON segment|terminated|ECONNRESET|socket hang up|overloaded|UNAVAILABLE|fetch failed/i.test(raw)) {
+    return 'transient';
+  }
+  return 'other';
+}
+
+// No máximo 1 nova tentativa: só falha passageira, antes de qualquer texto, com o app conectado.
+// Claude: o SDK já repete sozinho os erros HTTP (5xx/529); aqui só o erro dentro do stream.
+function shouldRetryProvider(ctx) {
+  const { kind, err, provider, attempt, sentChars, disconnected } = ctx;
+  if (attempt !== 1 || sentChars > 0 || disconnected || kind !== 'transient') return false;
+  if ((provider === 'claude' || provider === 'claude-opus') && (err?.status || err?.statusCode)) return false;
+  return true;
+}
+
+// Evento/JSON de erro para o app. Se já saiu texto, é "interrompida" (o app novo mantém o texto).
+function providerErrorEvent(kind, provider, sentChars, now = new Date()) {
+  const name = PROVIDER_NAMES[provider] || 'provedor de IA';
+  if (sentChars > 0 && kind !== 'disconnected') {
+    return { status: 502, error: 'provider_interrupted', message: `O ${name} interrompeu a resposta — tente de novo.` };
+  }
+  if (kind === 'transient') {
+    return { status: 503, error: 'provider_unavailable', message: `O ${name} não conseguiu responder agora — tente de novo.` };
+  }
+  if (kind === 'quota_day') {
+    const hour = geminiDailyResetHourBrasilia(now);
+    return { status: 429, error: 'provider_quota_day', message: `O limite grátis do ${name} acabou por hoje. ` +
+      (hour === null ? 'Tente amanhã ou use o Claude.' : `Volta às ${hour}h (horário de Brasília). Até lá, use o Claude.`) };
+  }
+  if (kind === 'quota_minute') {
+    return { status: 429, error: 'provider_quota_minute', message: `Muitas perguntas seguidas no ${name}. Espere 1 minuto e tente de novo.` };
+  }
+  if (kind === 'rate_limit') return { status: 429, error: 'provider_rate_limit', message: RATE_LIMIT_MESSAGE };
+  if (kind === 'empty') return { status: 502, error: 'empty_response', message: EMPTY_RESPONSE_MESSAGE };
+  if (kind === 'not_configured') {
+    return { status: 500, error: 'provider_not_configured', message: `O ${name} não está configurado no servidor. Troque o modelo de IA no menu.` };
+  }
+  return { status: 500, error: 'provider_failed', message: `Não foi possível obter a resposta do ${name} — tente de novo.` };
+}
+
 async function callClaude(systemPrompt, messages, maxTokens, model, onDelta) {
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -558,7 +641,14 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     res.flushHeaders();
   }
 
+  // Só números no log (nunca o texto): quanto texto já saiu e quando saiu o 1º pedaço.
+  let sentChars = 0;
+  let firstTextMs = null;
+  let attempt = 0;
   const sendDelta = (text) => {
+    if (!text) return;
+    if (firstTextMs === null) firstTextMs = Date.now() - t0;
+    sentChars += text.length;
     if (wantsStream && !res.destroyed && !res.writableEnded) {
       res.write(`data: ${JSON.stringify({ type: 'delta', text })}\n\n`);
     }
@@ -602,23 +692,51 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     systemPrompt += FORMAT_INSTRUCTION;
 
     const modelMap = { 'claude-opus': 'claude-opus-4-8', claude: ANTHROPIC_MODEL };
-    let result;
-
-    if (provider === 'claude' || provider === 'claude-opus') {
-      result = await callClaude(systemPrompt, apiMessages, maxTokens, modelMap[provider], sendDelta);
-    } else if (provider === 'openai') {
-      result = await callOpenAI(systemPrompt, apiMessages, maxTokens, sendDelta);
-    } else if (provider === 'gemini') {
-      result = await callGemini(systemPrompt, apiMessages, maxTokens, sendDelta);
-    } else {
+    const callProvider = async () => {
+      if (provider === 'claude' || provider === 'claude-opus') {
+        return callClaude(systemPrompt, apiMessages, maxTokens, modelMap[provider], sendDelta);
+      } else if (provider === 'openai') {
+        return callOpenAI(systemPrompt, apiMessages, maxTokens, sendDelta);
+      } else if (provider === 'gemini') {
+        return callGemini(systemPrompt, apiMessages, maxTokens, sendDelta);
+      }
       throw new Error(`Unknown provider: ${provider}`);
+    };
+
+    let result;
+    for (;;) {
+      attempt += 1;
+      try {
+        result = await callProvider();
+        // Gemini: nenhum pedaço do stream trouxe finishReason → o stream foi interrompido
+        // (ex.: erro do Google dentro do stream, que o SDK não reconhece).
+        if (provider === 'gemini' && !result.stopReason) {
+          const error = new Error('gemini_stream_without_finish_reason');
+          error.code = 'stream_interrupted';
+          throw error;
+        }
+        break;
+      } catch (err) {
+        const kind = classifyProviderError(err);
+        const disconnected = clientDisconnected || res.destroyed;
+        if (!shouldRetryProvider({ kind, err, provider, attempt, sentChars, disconnected })) throw err;
+        console.log(JSON.stringify({
+          event: 'chat_retry', provider, model, ms: Date.now() - t0, kind,
+          status: err.status || err.statusCode || null, name: err.name,
+          ...(err.code === 'stream_interrupted' ? { stop: null } : {}),
+        }));
+        // Comentário SSE: o app rearma o timer de inatividade e o parser ignora a linha.
+        if (wantsStream && !res.destroyed && !res.writableEnded) res.write(': retry\n\n');
+        await new Promise(resolve => setTimeout(resolve, CHAT_RETRY_DELAY_MS));
+        if (clientDisconnected || res.destroyed) throw err;
+      }
     }
     const fullText = result.text;
     // Cortada pelo limite de tamanho: o app mostra um aviso no fim da bolha.
     const truncated = isLengthStop(result.stopReason);
     const logFields = {
-      provider, model, ms: Date.now()-t0, chars: fullText.length, foundInManual,
-      stop: result.stopReason, truncated,
+      provider, model, ms: Date.now()-t0, firstTextMs, chars: fullText.length, foundInManual,
+      stop: result.stopReason, truncated, retry: attempt - 1,
       ...(result.thoughts != null ? { thoughts: result.thoughts } : {}),
     };
 
@@ -653,14 +771,17 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     } catch (releaseError) {
       console.error(`Usage release failed for uid=${req.uid}:`, releaseError.message);
     }
-    const providerRateLimit = isProviderRateLimit(err);
-    const emptyResponse = err.code === 'empty_response';
-    const status = providerRateLimit ? 429 : emptyResponse ? 502 : 500;
-    const error = providerRateLimit ? 'provider_rate_limit' : emptyResponse ? 'empty_response' : 'provider_error';
-    const message = providerRateLimit
-      ? 'Serviço de IA temporariamente indisponível. Tente em instantes.'
-      : err.message;
-    console.error(`chat error provider=${provider} model=${model} status=${err.status || err.statusCode || status}:`, err.message);
+    const kind = classifyProviderError(err);
+    const { status, error, message } = providerErrorEvent(kind, provider, sentChars);
+    const quotaId = (/"quotaId":"([^"]+)"/.exec(String(err.message || '')) || [])[1];
+    // Texto cru do provedor só aqui no log; o app recebe a mensagem em português.
+    console.error(
+      `chat error provider=${provider} model=${model} status=${err.status || err.statusCode || status}` +
+      ` kind=${kind} retry=${Math.max(0, attempt - 1)} ms=${Date.now() - t0} firstTextMs=${firstTextMs ?? '-'}` +
+      ` chars=${sentChars} name=${err.name}${quotaId ? ` quotaId=${quotaId}` : ''}` +
+      `${err.code === 'stream_interrupted' ? ' stop=null→interrompida' : ''}:`,
+      err.message,
+    );
     if (wantsStream) {
       if (!res.destroyed && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ type: 'usage', ...usageAfterRelease })}\n\n`);
