@@ -573,6 +573,70 @@ function buildGeminiMessages(messages) {
   return { history: mapped, userText: lastMsg?.parts[0]?.text || '' };
 }
 
+// ── Cauda do stream do Gemini (diagnóstico do "Incomplete JSON segment at the end") ──
+// O SDK guarda o resto sem delimitador numa variável local e o erro não o carrega. Aqui
+// o fetch global (usado pelo SDK) é embrulhado SÓ dentro do callGemini (AsyncLocalStorage)
+// e SÓ para o host do Gemini: um TransformStream repassa cada pedaço sem mudança e guarda
+// os últimos GEMINI_TAIL_BYTES. Todas as outras chamadas passam direto.
+const { AsyncLocalStorage } = require('async_hooks');
+const GEMINI_HOST = 'generativelanguage.googleapis.com';
+const GEMINI_TAIL_BYTES = 2048;
+const GEMINI_REST_LOG_CHARS = 300;
+const geminiTapScope = new AsyncLocalStorage();
+
+function createTailTap(maxBytes) {
+  let tail = Buffer.alloc(0);
+  const stream = new TransformStream({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+      const piece = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      const keep = piece.length > maxBytes ? piece.subarray(piece.length - maxBytes) : piece;
+      const joined = Buffer.concat([tail, keep]);
+      // Cópia: nunca segura o buffer grande por trás de um subarray.
+      tail = joined.length > maxBytes ? Buffer.from(joined.subarray(joined.length - maxBytes)) : joined;
+    },
+  });
+  return { stream, tail: () => tail, maxBytes };
+}
+
+function installGeminiTailTap() {
+  const baseFetch = globalThis.fetch;
+  if (typeof baseFetch !== 'function' || baseFetch.geminiTailTap) return;
+  const wrapped = async function (input, init) {
+    const scope = geminiTapScope.getStore();
+    if (!scope) return baseFetch(input, init);
+    let host = '';
+    try { host = new URL(typeof input === 'string' || input instanceof URL ? input : input.url).host; } catch {}
+    if (host !== GEMINI_HOST) return baseFetch(input, init);
+    const res = await baseFetch(input, init);
+    if (!res.body) return res;
+    const tap = createTailTap(GEMINI_TAIL_BYTES);
+    scope.tap = tap;
+    return new Response(res.body.pipeThrough(tap.stream), { status: res.status, statusText: res.statusText, headers: res.headers });
+  };
+  wrapped.geminiTailTap = true;
+  globalThis.fetch = wrapped;
+}
+installGeminiTailTap();
+
+// Pura: o que sobrou depois do último delimitador SSE (o mesmo que o SDK tinha no buffer).
+// Só números, a não ser que o resto seja um JSON de erro do Google (sem texto de resposta).
+function describeGeminiRest(tailText, tailFull) {
+  const delimiters = ['\r\n\r\n', '\n\n', '\r\r'];
+  let cut = -1;
+  for (const d of delimiters) {
+    const i = tailText.lastIndexOf(d);
+    if (i !== -1 && i + d.length > cut) cut = i + d.length;
+  }
+  const rest = cut === -1 ? tailText : tailText.slice(cut);
+  const restLen = `${Buffer.byteLength(rest)}${cut === -1 && tailFull ? '+' : ''}`;
+  const startsWithData = /^\s*data:/.test(rest);
+  const isGoogleError = /(^|[^\\])"error"\s*:/.test(rest) && !rest.includes('"candidates"');
+  let out = ` restLen=${restLen} startsWithData=${startsWithData ? 'sim' : 'não'}`;
+  if (isGoogleError) out += ` rest=${rest.replace(/\s+/g, ' ').trim().slice(0, GEMINI_REST_LOG_CHARS)}`;
+  return out;
+}
+
 async function callGemini(systemPrompt, messages, maxTokens, onDelta) {
   const { GoogleGenAI } = await import('@google/genai');
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -580,22 +644,29 @@ async function callGemini(systemPrompt, messages, maxTokens, onDelta) {
   let stopReason = null;
   let thoughts = null;
   const { history, userText } = buildGeminiMessages(messages);
+  const scope = { tap: null };
   try {
-    const chat = ai.chats.create({
-      model: GEMINI_MODEL,
-      config: buildGeminiConfig(systemPrompt, maxTokens),
-      history,
+    await geminiTapScope.run(scope, async () => {
+      const chat = ai.chats.create({
+        model: GEMINI_MODEL,
+        config: buildGeminiConfig(systemPrompt, maxTokens),
+        history,
+      });
+      const stream = await chat.sendMessageStream({ message: userText });
+      for await (const chunk of stream) {
+        const text = chunk.text;
+        if (text) { onDelta(text); fullText += text; }
+        const reason = chunk.candidates?.[0]?.finishReason;
+        if (reason) stopReason = reason;
+        if (chunk.usageMetadata?.thoughtsTokenCount != null) thoughts = chunk.usageMetadata.thoughtsTokenCount;
+      }
     });
-    const stream = await chat.sendMessageStream({ message: userText });
-    for await (const chunk of stream) {
-      const text = chunk.text;
-      if (text) { onDelta(text); fullText += text; }
-      const reason = chunk.candidates?.[0]?.finishReason;
-      if (reason) stopReason = reason;
-      if (chunk.usageMetadata?.thoughtsTokenCount != null) thoughts = chunk.usageMetadata.thoughtsTokenCount;
-    }
   } catch (e) {
     if (e.status) console.error(`Gemini HTTP ${e.status} ${e.statusText || ''}:`, String(e.message).slice(0, 500));
+    if (scope.tap && /Incomplete JSON segment/.test(String(e.message))) {
+      const tail = scope.tap.tail();
+      e.geminiRest = describeGeminiRest(tail.toString('utf8'), tail.length >= scope.tap.maxBytes);
+    }
     throw e;
   }
   return { text: fullText, stopReason, thoughts };
@@ -725,6 +796,7 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
           event: 'chat_retry', provider, model, ms: Date.now() - t0, kind,
           status: err.status || err.statusCode || null, name: err.name,
           ...(err.code === 'stream_interrupted' ? { stop: null } : {}),
+          ...(err.geminiRest ? { rest: err.geminiRest.trim() } : {}),
         }));
         // Comentário SSE: o app rearma o timer de inatividade e o parser ignora a linha.
         if (wantsStream && !res.destroyed && !res.writableEnded) res.write(': retry\n\n');
@@ -780,7 +852,7 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
       `chat error provider=${provider} model=${model} status=${err.status || err.statusCode || status}` +
       ` kind=${kind} retry=${Math.max(0, attempt - 1)} ms=${Date.now() - t0} firstTextMs=${firstTextMs ?? '-'}` +
       ` chars=${sentChars} name=${err.name}${quotaId ? ` quotaId=${quotaId}` : ''}` +
-      `${err.code === 'stream_interrupted' ? ' stop=null→interrompida' : ''}:`,
+      `${err.code === 'stream_interrupted' ? ' stop=null→interrompida' : ''}${err.geminiRest || ''}:`,
       err.message,
     );
     if (wantsStream) {
