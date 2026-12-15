@@ -15,6 +15,26 @@ const REPO_RAW = 'https://raw.githubusercontent.com/gptmaycondb/techguide-ia/mai
 const GEMINI_MODEL    = process.env.GEMINI_MODEL    || 'gemini-2.5-flash';
 const OPENAI_MODEL    = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
+// Gemini 2.5+ "pensa" antes de responder e os tokens de raciocínio contam no maxOutputTokens.
+// Limite do Gemini = max_tokens do app + esta folga, para o raciocínio não comer a resposta.
+// Ajustável no Render sem deploy (ver thoughts= no log de cada resposta do Gemini).
+const GEMINI_THINKING_HEADROOM = parseHeadroom(process.env.GEMINI_THINKING_HEADROOM);
+// Resposta sem nenhum texto (ex.: Gemini gastou o limite raciocinando): não é cobrada e vira erro no app.
+const EMPTY_RESPONSE_MESSAGE = 'A IA não gerou resposta — tente de novo.';
+
+function parseHeadroom(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 && n <= 32768 ? n : 8192;
+}
+
+// Modelo efetivamente usado por provider (para o log).
+function modelForProvider(provider) {
+  if (provider === 'claude-opus') return 'claude-opus-4-8';
+  if (provider === 'claude') return ANTHROPIC_MODEL;
+  if (provider === 'openai') return OPENAI_MODEL;
+  if (provider === 'gemini') return GEMINI_MODEL;
+  return 'desconhecido';
+}
 
 function parseDailyLimit(value) {
   const parsed = Number(value);
@@ -410,25 +430,34 @@ function buildClaudeParams(systemPrompt, messages, maxTokens, model) {
   };
 }
 
-function buildGeminiConfig(systemPrompt) {
+function buildGeminiConfig(systemPrompt, maxTokens) {
   return {
     systemInstruction: systemPrompt,
+    maxOutputTokens: (maxTokens || 3072) + GEMINI_THINKING_HEADROOM,
     ...(AI_TEMPERATURE === null ? {} : { temperature: AI_TEMPERATURE }),
   };
+}
+
+// Motivo de parada de cada provedor → a resposta foi cortada pelo limite de tamanho?
+function isLengthStop(reason) {
+  return reason === 'max_tokens' || reason === 'MAX_TOKENS' || reason === 'length';
 }
 
 async function callClaude(systemPrompt, messages, maxTokens, model, onDelta) {
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
   let fullText = '';
+  let stopReason = null;
   const stream = await client.messages.stream(buildClaudeParams(systemPrompt, messages, maxTokens, model));
   for await (const event of stream) {
     if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
       onDelta(event.delta.text);
       fullText += event.delta.text;
+    } else if (event.type === 'message_delta' && event.delta?.stop_reason) {
+      stopReason = event.delta.stop_reason;
     }
   }
-  return fullText;
+  return { text: fullText, stopReason };
 }
 
 async function callOpenAI(systemPrompt, messages, maxTokens, onDelta) {
@@ -439,11 +468,13 @@ async function callOpenAI(systemPrompt, messages, maxTokens, onDelta) {
     model: OPENAI_MODEL, max_tokens: maxTokens || 3072, stream: true,
     messages: [{ role: 'system', content: systemPrompt }, ...messages],
   });
+  let stopReason = null;
   for await (const chunk of stream) {
     const text = chunk.choices[0]?.delta?.content || '';
     if (text) { onDelta(text); fullText += text; }
+    if (chunk.choices[0]?.finish_reason) stopReason = chunk.choices[0].finish_reason;
   }
-  return fullText;
+  return { text: fullText, stopReason };
 }
 
 // Pure function — testable without API key (SDK validates history client-side)
@@ -462,23 +493,28 @@ async function callGemini(systemPrompt, messages, maxTokens, onDelta) {
   const { GoogleGenAI } = await import('@google/genai');
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
   let fullText = '';
+  let stopReason = null;
+  let thoughts = null;
   const { history, userText } = buildGeminiMessages(messages);
   try {
     const chat = ai.chats.create({
       model: GEMINI_MODEL,
-      config: buildGeminiConfig(systemPrompt),
+      config: buildGeminiConfig(systemPrompt, maxTokens),
       history,
     });
     const stream = await chat.sendMessageStream({ message: userText });
     for await (const chunk of stream) {
       const text = chunk.text;
       if (text) { onDelta(text); fullText += text; }
+      const reason = chunk.candidates?.[0]?.finishReason;
+      if (reason) stopReason = reason;
+      if (chunk.usageMetadata?.thoughtsTokenCount != null) thoughts = chunk.usageMetadata.thoughtsTokenCount;
     }
   } catch (e) {
     if (e.status) console.error(`Gemini HTTP ${e.status} ${e.statusText || ''}:`, String(e.message).slice(0, 500));
     throw e;
   }
-  return fullText;
+  return { text: fullText, stopReason, thoughts };
 }
 
 // ── Index map ─────────────────────────────────────────────────────────────────
@@ -531,9 +567,12 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     res.write(`data: ${JSON.stringify({ type: 'usage', ...req.usage })}\n\n`);
   }
 
+  // Provider PEDIDO pelo app = o usado (não há fallback entre provedores).
+  const provider = req.body.provider || 'claude';
+  const model = modelForProvider(provider);
+
   try {
     const isNew = !!req.body.query;
-    const provider = req.body.provider || 'claude';
     const maxTokens = req.body.max_tokens || 3072;
 
     let systemPrompt, apiMessages, foundInManual;
@@ -563,16 +602,32 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     systemPrompt += FORMAT_INSTRUCTION;
 
     const modelMap = { 'claude-opus': 'claude-opus-4-8', claude: ANTHROPIC_MODEL };
-    let fullText = '';
+    let result;
 
     if (provider === 'claude' || provider === 'claude-opus') {
-      fullText = await callClaude(systemPrompt, apiMessages, maxTokens, modelMap[provider], sendDelta);
+      result = await callClaude(systemPrompt, apiMessages, maxTokens, modelMap[provider], sendDelta);
     } else if (provider === 'openai') {
-      fullText = await callOpenAI(systemPrompt, apiMessages, maxTokens, sendDelta);
+      result = await callOpenAI(systemPrompt, apiMessages, maxTokens, sendDelta);
     } else if (provider === 'gemini') {
-      fullText = await callGemini(systemPrompt, apiMessages, maxTokens, sendDelta);
+      result = await callGemini(systemPrompt, apiMessages, maxTokens, sendDelta);
     } else {
       throw new Error(`Unknown provider: ${provider}`);
+    }
+    const fullText = result.text;
+    // Cortada pelo limite de tamanho: o app mostra um aviso no fim da bolha.
+    const truncated = isLengthStop(result.stopReason);
+    const logFields = {
+      provider, model, ms: Date.now()-t0, chars: fullText.length, foundInManual,
+      stop: result.stopReason, truncated,
+      ...(result.thoughts != null ? { thoughts: result.thoughts } : {}),
+    };
+
+    // Nada de texto, por qualquer motivo de parada → libera a cota (catch) e manda erro ao app.
+    if (!fullText.trim()) {
+      console.log(JSON.stringify({ ...logFields, empty: true }));
+      const error = new Error(EMPTY_RESPONSE_MESSAGE);
+      error.code = 'empty_response';
+      throw error;
     }
 
     if (clientDisconnected || res.destroyed) {
@@ -582,14 +637,14 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     }
 
     req.usage = await confirmUsage(req.quotaReservation);
-    console.log(JSON.stringify({ provider, ms: Date.now()-t0, chars: fullText.length, foundInManual }));
+    console.log(JSON.stringify(logFields));
 
     if (wantsStream) {
       res.write(`data: ${JSON.stringify({ type: 'usage', ...req.usage })}\n\n`);
-      res.write(`data: ${JSON.stringify({ type: 'done', foundInManual })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'done', foundInManual, ...(truncated ? { truncated: true } : {}) })}\n\n`);
       res.end();
     } else {
-      res.json({ content: [{ text: fullText }], foundInManual, usage: req.usage });
+      res.json({ content: [{ text: fullText }], foundInManual, ...(truncated ? { truncated: true } : {}), usage: req.usage });
     }
   } catch (err) {
     let usageAfterRelease = req.usage;
@@ -599,12 +654,13 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
       console.error(`Usage release failed for uid=${req.uid}:`, releaseError.message);
     }
     const providerRateLimit = isProviderRateLimit(err);
-    const status = providerRateLimit ? 429 : 500;
-    const error = providerRateLimit ? 'provider_rate_limit' : 'provider_error';
+    const emptyResponse = err.code === 'empty_response';
+    const status = providerRateLimit ? 429 : emptyResponse ? 502 : 500;
+    const error = providerRateLimit ? 'provider_rate_limit' : emptyResponse ? 'empty_response' : 'provider_error';
     const message = providerRateLimit
       ? 'Serviço de IA temporariamente indisponível. Tente em instantes.'
       : err.message;
-    console.error(`chat error status=${err.status || err.statusCode || status}:`, err.message);
+    console.error(`chat error provider=${provider} model=${model} status=${err.status || err.statusCode || status}:`, err.message);
     if (wantsStream) {
       if (!res.destroyed && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ type: 'usage', ...usageAfterRelease })}\n\n`);
