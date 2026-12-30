@@ -4,7 +4,28 @@ const cors = require('cors');
 const admin = require('firebase-admin');
 
 const app = express();
-app.use(cors());
+// ── CORS ─────────────────────────────────────────────────────────────────────
+// Só o site (WEB_ORIGINS no Render, separado por vírgula) lê as respostas no navegador.
+// O app nativo (APK novo e antigos) não manda Origin e continua aceito. CORS não é
+// autenticação: a proteção continua sendo o token do Firebase.
+const DEFAULT_WEB_ORIGINS = 'https://gptmaycondb.github.io';
+
+function parseWebOrigins(value) {
+  const raw = value === undefined ? DEFAULT_WEB_ORIGINS : String(value);
+  return raw.split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+}
+
+function isAllowedOrigin(origin, allowed) {
+  return !origin || allowed.includes(origin);
+}
+
+const WEB_ORIGINS = parseWebOrigins(process.env.WEB_ORIGINS);
+app.use(cors({
+  origin: (origin, cb) => cb(null, isAllowedOrigin(origin, WEB_ORIGINS)),
+  methods: ['GET', 'POST'],
+  allowedHeaders: ['Authorization', 'Content-Type', 'Accept'],
+  maxAge: 600,
+}));
 app.use(express.json({ limit: '4mb' }));
 
 const PORT = process.env.PORT || 3000;
@@ -709,7 +730,7 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    // Access-Control-Allow-Origin já vem do middleware cors (só o site ou nenhum).
     res.flushHeaders();
   }
 
@@ -870,6 +891,7 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
 // ── Start ─────────────────────────────────────────────────────────────────────
 app.listen(PORT, async () => {
   console.log(`Server listening on port ${PORT}`);
+  console.log(`cors web origins: ${WEB_ORIGINS.join(', ') || '(nenhuma — só o app)'}`);
 
   if (process.env.ANTHROPIC_API_KEY) console.log(`provider=claude model=${ANTHROPIC_MODEL}`);
   if (process.env.OPENAI_API_KEY)    console.log(`provider=openai model=${OPENAI_MODEL}`);
