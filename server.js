@@ -693,6 +693,20 @@ async function callGemini(systemPrompt, messages, maxTokens, onDelta) {
   return { text: fullText, stopReason, thoughts };
 }
 
+// Diagnóstico do início: lista os modelos do Gemini. A chave vai no cabeçalho x-goog-api-key,
+// nunca na URL (URL aparece em log de proxy e em mensagem de erro).
+// GEMINI_LIST_MODELS=0 pula a chamada (avaliação automática: não gasta pedido).
+function shouldListGeminiModels(env) {
+  return env.GEMINI_LIST_MODELS !== '0';
+}
+
+async function listGeminiModels(apiKey, fetchFn = fetch) {
+  const r = await fetchFn(`https://${GEMINI_HOST}/v1beta/models`, { headers: { 'x-goog-api-key': apiKey } });
+  if (!r.ok) return { ok: false, status: r.status };
+  const data = await r.json();
+  return { ok: true, names: (data.models || []).map(m => m.name.replace('models/', '')) };
+}
+
 // ── Index map ─────────────────────────────────────────────────────────────────
 const MANUAL_KEY_MAP = {
   'mfpe52645':'e52645_guia', 'e52645_guia':'e52645_guia',
@@ -897,16 +911,18 @@ app.listen(PORT, async () => {
   if (process.env.OPENAI_API_KEY)    console.log(`provider=openai model=${OPENAI_MODEL}`);
   if (process.env.GEMINI_API_KEY) {
     console.log(`provider=gemini model=${GEMINI_MODEL}`);
-    try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${process.env.GEMINI_API_KEY}`);
-      if (r.ok) {
-        const data = await r.json();
-        const names = (data.models || []).map(m => m.name.replace('models/', ''));
-        console.log(`gemini models (${names.length}): ${names.slice(0, 8).join(', ')}${names.length > 8 ? '…' : ''}`);
-      } else {
-        console.warn(`gemini ListModels: HTTP ${r.status}`);
-      }
-    } catch (e) { console.warn('gemini ListModels failed:', e.message); }
+    if (shouldListGeminiModels(process.env)) {
+      try {
+        const r = await listGeminiModels(process.env.GEMINI_API_KEY);
+        if (r.ok) {
+          console.log(`gemini models (${r.names.length}): ${r.names.slice(0, 8).join(', ')}${r.names.length > 8 ? '…' : ''}`);
+        } else {
+          console.warn(`gemini ListModels: HTTP ${r.status}`);
+        }
+      } catch (e) { console.warn('gemini ListModels failed:', e.message); }
+    } else {
+      console.log('gemini ListModels: pulado (GEMINI_LIST_MODELS=0)');
+    }
   }
 
   await loadEmbeddings();
