@@ -37,7 +37,25 @@ function partEquipment(system, manualId, models = DEFAULT) {
 // Depois das peças, a série (annotateSeries, abaixo).
 function annotateParts(system, manualId, models = DEFAULT, { removeOther = false } = {}) {
   const text = String(system == null ? '' : system);
-  return annotateSeries(annotatePartNumbers(text, manualId, models, removeOther), manualId, models, { removeOther });
+  return annotateSeries(annotateServiceTitles(annotatePartNumbers(text, manualId, models, removeOther), manualId, models), manualId, models, { removeOther });
+}
+
+// Títulos do modelo de serviço da HP nos TRECHOS (PR de prompt, T1 do #97): no manual do E826 o bloco "After performing
+// service / Turn the printer power on" vem ANTES do "1. Remove the fuser assembly", e a IA pôs "ligar" como passo de
+// antes do serviço (2/2). Só equipamento HP (os que têm mapa de peças em part_models.json: E52645, E62655, E826);
+// Ricoh não muda. Idempotente: título já seguido de "[" fica.
+const SERVICE_TITLES = [
+  [/\bBefore performing service\b(?!\s*\[)/g, 'Before performing service [antes do serviço]'],
+  [/\bAfter performing service\b(?!\s*\[)/g, 'After performing service [depois do serviço: vai no fim da resposta]'],
+  [/\bPost[- ]service test\b(?!\s*\[)/g, m => `${m} [teste depois do serviço]`],
+];
+function annotateServiceTitles(text, manualId, models = DEFAULT) {
+  const span = trechos(text);
+  if (!span || !partEquipment(text, manualId, models)) return text;
+  const [start, end] = span;
+  let block = text.slice(start, end);
+  for (const [rx, rep] of SERVICE_TITLES) block = block.replace(rx, rep);
+  return text.slice(0, start) + block + text.slice(end);
 }
 
 function trechos(text) {
@@ -83,7 +101,9 @@ function seriesEquipment(system, manualId, models = DEFAULT) {
   const S = models && models.series;
   if (!S || typeof S !== 'object') return null;
   if (validId(manualId) && Object.prototype.hasOwnProperty.call(S, manualId)) return S[manualId];
-  const head = String(system).replace(SERIES_HEAD, '').slice(0, 300);
+  // já anotado: pula a linha da série inteira (até a linha em branco) antes de ler o começo do prompt
+  const sys = String(system), skip = sys.startsWith(SERIES_HEAD) ? sys.indexOf('\n\n') + 2 : 0;
+  const head = sys.slice(skip > 1 ? skip : 0).slice(0, 300);
   return Object.values(S).find(e => e.match.some(m => head.includes(m))) || null;
 }
 
@@ -146,7 +166,20 @@ function annotateSeries(text, manualId, models = DEFAULT, { removeOther = false 
     out = out.slice(0, start) + res + block.slice(at) + out.slice(end);
   }
   if (out.startsWith(SERIES_HEAD)) return out;
-  return `${SERIES_HEAD}${se.label}. Quando o manual der valores por modelo, responda para cada modelo.\n\n${out}`;
+  return `${seriesLine(se)}\n\n${out}`;
 }
 
-module.exports = { annotateParts, annotateSeries, seriesEquipment, seriesGroups, partEquipment, loadPartModels, pnBase, START, END, SERIES_HEAD };
+// Linha da série (PR de prompt): a regra da série mora só aqui (saiu do FORMAT_INSTRUCTION do server.js).
+// Casos reais: S1 tirou o 3055 de "MP 2555 SP/3055 SP"; P1 repetiu os mesmos números para cada modelo;
+// T1 repetiu "(para a série …)" em cada linha. Exemplo = 2 primeiros modelos no formato do trecho.
+function seriesLine(se) {
+  const names = se.own.map(k => se.names[k]).filter(Boolean);
+  let ex = '';
+  if (names.length >= 2) {
+    const pfx = names[0].replace(/\S+$/, ''), sp = /^MP /.test(names[0]) && /^\d/.test(names[0].slice(pfx.length)) ? ' SP' : '';
+    ex = ` (ex.: "${names[0]}${sp}/${names[1].slice(pfx.length)}${sp}")`;
+  }
+  return `${SERIES_HEAD}${se.label} (todos são deste equipamento). Valor diferente por modelo (ex.: part number, SP): responda grupo por grupo, com os modelos copiados como estão no trecho${ex}, sem tirar nem juntar modelos; nunca generalize para a série o que o trecho dá só para alguns. Valor igual para todos: diga uma vez só, sem repetir a série nem os modelos.`;
+}
+
+module.exports = { annotateParts, annotateServiceTitles, annotateSeries, seriesEquipment, seriesGroups, seriesLine, partEquipment, loadPartModels, pnBase, START, END, SERIES_HEAD };
