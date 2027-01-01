@@ -316,6 +316,9 @@ const requireUsage = createUsageLimit({
 // Fidelidade: seções só quando os trechos sustentam; Complemento só para conselho geral
 // (nunca números, páginas, menus, faixas de SP, códigos alternativos ou estatísticas);
 // trecho cortado não é completado de memória.
+// Anota os part numbers dos TRECHOS com os modelos (mapa backend/part_models.json). Ver part_annotate.js.
+const { annotateParts } = require('./part_annotate');
+
 const FORMAT_INSTRUCTION = [
   '',
   '',
@@ -329,7 +332,7 @@ const FORMAT_INSTRUCTION = [
   '- Títulos curtos em linha própria (ex.: "Causas:", "Solução:"); listas com • ou com números (1., 2., 3.).',
   '',
   'TAMANHO E ESTILO:',
-  '- Responda só o que foi perguntado, de forma curta e direta, em português do Brasil.',
+  '- Responda só o que foi perguntado, de forma curta e direta.',
   '- Responda somente à última mensagem do usuário; use o histórico apenas como contexto.',
   '- Sem introdução (ex.: "Como técnico especialista..."), sem resumo no fim, sem oferecer ajuda extra e sem pedir mais dados ao usuário (exceto pedir para conferir o código digitado).',
   '- Não use caixas desenhadas com caracteres, emojis, checklists, fluxogramas, tabelas de severidade, frequência ou eficácia, nem seções de "possíveis interpretações". Não repita a mesma informação.',
@@ -342,7 +345,7 @@ const FORMAT_INSTRUCTION = [
   '- SP (Service Program) só existe na Ricoh. Pedido de SP em equipamento HP: comece dizendo, com suas palavras, que equipamentos HP não usam SP; depois dê o ajuste equivalente dos trechos ou, se não houver, diga que não consta no manual.',
   '- (Complemento) só para conselho geral e curto que NÃO esteja nos trechos (ex.: verificar conectores, reiniciar o equipamento). O que vem dos trechos, mesmo traduzido ou resumido, vai sem (Complemento).',
   '- É PROIBIDO dar, mesmo como (Complemento), números específicos que não estejam nos trechos: part numbers, números ou valores de SP, valores elétricos ou de ajuste (tensão, resistência, corrente, temperatura) e códigos de erro. Nesses casos escreva: "Esse número não consta no manual deste equipamento."',
-  '- Peças: o manual pode cobrir a família. Dê só o part number deste equipamento (o do início destas instruções): se o trecho disser os modelos de cada número (ex.: entre parênteses), use só a linha dele; número sem modelo que outro trecho atribui a outro modelo vale a atribuição. Se só houver o de outro modelo, diga de qual é e que a compatibilidade não consta. Se houver números diferentes para a mesma peça e nenhum trecho disser de qual modelo é cada um, não escolha: mostre todos, diga que a compatibilidade com este equipamento não consta no manual e que é preciso confirmar o número antes de comprar (ex.: na etiqueta da peça instalada). Nunca afirme compatibilidade que o trecho não afirma.',
+  '- Peças: part number dos trechos pode vir anotado ([peça do …]). O anotado como deste equipamento é a resposta: dê esse, mesmo que outro trecho traga outro número; se citar o de outro modelo, diga de qual é. "Não consta" só se nenhum trecho tiver o número deste equipamento. Sem anotação, use o modelo do trecho; números diferentes para a mesma peça sem modelo: não escolha, mostre todos, diga que a compatibilidade não consta no manual e que é preciso confirmar o número antes de comprar (ex.: na etiqueta da peça instalada). Nunca afirme compatibilidade que o trecho não afirma.',
   '- Série (ex.: MP 2555/3055/3555): todo modelo da série é deste equipamento. Valor que muda por modelo (part number, SP): dê o de cada modelo da série, com o modelo; linha com algum modelo da série vale para ele ("MP 3555 SP/4055 SP" vale para o MP 3555). Nunca generalize para a série o que o trecho dá só para alguns modelos.',
   '- A cópia exata vale só para códigos, part numbers, números e valores de SP, nomes de peças, placas, conectores e sinais, e caminhos de menu: escreva como no trecho, junto com o nome da peça ou função que aparece com o número. Nunca associe um número a outra peça ou função. O restante do texto do trecho vai só em português, sem o original ao lado.',
   '- Também é PROIBIDO, se não estiver nos trechos: porcentagens e estatísticas (ex.: "resolve 60% dos casos"), números de página, caminhos de menu, faixas de SP (ex.: "SP3-7xx"), códigos alternativos (ex.: "pode ser o código X") e tabelas ou listas de famílias de códigos.',
@@ -799,7 +802,7 @@ app.post('/chat', requireAuth, requireUsage, async (req, res) => {
       foundInManual = true;
     }
 
-    systemPrompt += FORMAT_INSTRUCTION;
+    systemPrompt = annotateParts(systemPrompt, req.body.manualId, undefined, { removeOther: true }) + FORMAT_INSTRUCTION;
 
     const modelMap = { 'claude-opus': 'claude-opus-4-8', claude: ANTHROPIC_MODEL };
     const callProvider = async () => {
