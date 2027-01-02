@@ -179,7 +179,7 @@ function seriesLine(se) {
     const pfx = names[0].replace(/\S+$/, ''), sp = /^MP /.test(names[0]) && /^\d/.test(names[0].slice(pfx.length)) ? ' SP' : '';
     ex = ` (ex.: "${names[0]}${sp}/${names[1].slice(pfx.length)}${sp}")`;
   }
-  return `${SERIES_HEAD}${se.label} (todos são deste equipamento). Valor diferente por modelo (ex.: part number, SP): responda grupo por grupo, com os modelos copiados como estão no trecho${ex}, sem tirar nem juntar modelos; nunca generalize para a série o que o trecho dá só para alguns. Valor igual para todos: diga uma vez só, sem repetir a série nem os modelos.`;
+  return `${SERIES_HEAD}${se.label} (todos são deste equipamento). Valor diferente por modelo (ex.: part number, SP): responda grupo por grupo, com os modelos copiados como estão no trecho${ex}, sem tirar nem juntar modelos; nunca generalize para a série o que o trecho dá só para alguns. Grupo marcado [não é deste equipamento] fica fora da resposta: não o cite. Valor igual para todos: diga uma vez só, sem repetir a série nem os modelos.`;
 }
 
 module.exports = { annotateParts, annotateServiceTitles, annotateSeries, seriesEquipment, seriesGroups, seriesLine, partEquipment, loadPartModels, pnBase, START, END, SERIES_HEAD };
